@@ -1,3 +1,4 @@
+---
 - name: Ensure we have a deploy group
   group:
     name: deploy
@@ -9,19 +10,100 @@
     shell: /bin/bash
     group: deploy
 
-## This will ensure that the listed keys are present
-## but it does not remove other keys. If we have a need to revoke
-## access we'll have to do something different.
-- name: Create authorized_keys files for local accounts
-  authorized_key:
-    user: "{{ item[0] }}"
-    key: https://github.com/{{ item[1] }}.keys
-    comment: "{{ item[1] }}"
-  with_nested:
-    #- ['deploy', 'ubuntu', 'root']
-    - ['deploy', 'root']
-    - "{{ github_users }}"
-  register: add_authorized_keys
+- name: Refuse to manage authorized_keys without a populated ssh_users list
+  ansible.builtin.assert:
+    that:
+      - ssh_users is defined
+      - ssh_users | length > 0
+    fail_msg: >-
+      ssh_users is empty or undefined. Refusing to apply exclusive
+      authorized_keys, which would lock everyone out of deploy and root.
+  tags:
+    - userkeys
+
+# Fetched once from the controller, not once per host. A failed fetch (GitLab answers an unknown
+# username with a 403 challenge page, not a 404) is recorded rather than raised, so the check
+# below names the person and the HTTP status. any_errors_fatal makes that check stop every host.
+- name: Fetch SSH public keys for permitted users
+  ansible.builtin.uri:
+    url: "{{ ssh_keys_base_url }}/{{ item }}.keys"
+    return_content: true
+    timeout: 20
+  # Retried so a GitLab rate limit or network blip is not reported as a missing key.
+  retries: 3
+  delay: 5
+  until: ssh_keys_fetched.status | default(-1) in [200, 403, 404]
+  failed_when: false
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+  delegate_to: localhost
+  become: false
+  run_once: true
+  any_errors_fatal: true
+  loop: "{{ ssh_users }}"
+  register: ssh_keys_fetched
+  check_mode: false
+  tags:
+    - userkeys
+
+# Only ed25519 keys are authorised: RSA, ECDSA and DSA keys are dropped here.
+- name: Start with no ed25519 keys collected
+  ansible.builtin.set_fact:
+    ssh_ed25519_keys_by_user: {}
+  tags:
+    - userkeys
+
+- name: Keep only the ed25519 keys of each permitted user
+  ansible.builtin.set_fact:
+    ssh_ed25519_keys_by_user: >-
+      {{ ssh_ed25519_keys_by_user | combine({
+        item.item: (item.content | default('')).splitlines()
+          | map('trim')
+          | select('match', '^(ssh-ed25519|sk-ssh-ed25519@openssh[.]com) ')
+          | list
+      }) }}
+  loop: "{{ ssh_keys_fetched.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  tags:
+    - userkeys
+
+- name: Refuse to continue if any permitted user has no ed25519 key
+  ansible.builtin.assert:
+    that:
+      - ssh_ed25519_keys_by_user[item] | length > 0
+    fail_msg: >-
+      {{ item }} has no ed25519 SSH key at {{ ssh_keys_base_url }}/{{ item }}.keys (HTTP status
+      {{ (ssh_keys_fetched.results | selectattr('item', 'equalto', item) | first).status | default('none') }}).
+      Refusing to apply exclusive authorized_keys, which would lock them out.
+      Add an ed25519 key, or check the username.
+    quiet: true
+  any_errors_fatal: true
+  loop: "{{ ssh_users }}"
+  tags:
+    - userkeys
+
+# exclusive: true replaces the whole file, so removing someone from ssh_users revokes their access.
+- name: Set authorized_keys for local accounts (only listed ssh_users)
+  ansible.posix.authorized_key:
+    user: "{{ item }}"
+    exclusive: true
+    key: "{{ ssh_user_keys | trim }}"
+  vars:
+    # The last content line ends with a real newline that trim_blocks does not remove,
+    # so the result is trimmed at the point of use above.
+    ssh_user_keys: |-
+      {% for user in ssh_users -%}
+      {% for line in ssh_ed25519_keys_by_user[user] %}
+      {{ line }} {{ user }}
+      {% endfor %}
+      {% endfor %}
+  loop:
+    - deploy
+    - root
+  register: ssh_authorized_keys_set
+  tags:
+    - userkeys
 
 - name: Only allow ssh access with keys
   lineinfile:
@@ -29,5 +111,6 @@
     state: present
     regexp: "^#?PasswordAuthentication"
     line: "PasswordAuthentication no"
-  when: add_authorized_keys is success
+    validate: "sshd -t -f %s"
+  when: ssh_authorized_keys_set is defined and ssh_authorized_keys_set is success
   notify: sshd restart
