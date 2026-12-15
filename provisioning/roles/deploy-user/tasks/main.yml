@@ -28,6 +28,11 @@
   ansible.builtin.uri:
     url: "{{ ssh_keys_base_url }}/{{ item }}.keys"
     return_content: true
+    timeout: 20
+  # Retried so a GitLab rate limit or network blip is not reported as a missing key.
+  retries: 3
+  delay: 5
+  until: ssh_keys_fetched.status | default(-1) in [200, 403, 404]
   failed_when: false
   vars:
     ansible_python_interpreter: "{{ ansible_playbook_python }}"
@@ -96,7 +101,7 @@
   loop:
     - deploy
     - root
-  register: add_authorized_keys
+  register: ssh_authorized_keys_set
   tags:
     - userkeys
 
@@ -106,5 +111,6 @@
     state: present
     regexp: "^#?PasswordAuthentication"
     line: "PasswordAuthentication no"
-  when: add_authorized_keys is success
+    validate: "sshd -t -f %s"
+  when: ssh_authorized_keys_set is defined and ssh_authorized_keys_set is success
   notify: sshd restart

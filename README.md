@@ -238,6 +238,9 @@ To remove someone, take their username out of `ssh_users` and run the same comma
 replaced, so only the people in `ssh_users` keep access. The run stops before changing anything if anyone in
 `ssh_users` has no ed25519 key on GitLab (or the username doesn't exist), so a wrong username can't lock people out.
 
+The list trusts whoever owns each username on GitLab at the time of the run. If someone leaves, remove their username
+from `ssh_users` straight away, because a deleted GitLab account's username can be registered by someone else.
+
 ## Deploying to production
 
 One gotcha is that we're still on Capistrano 2 which doesn't apply database migrations
