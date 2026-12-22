@@ -221,6 +221,26 @@ You should run this if you change:
 * `provisioning/requirements.yml` - ansible roles downloaded rather than committed to git
 * The version of python3 installed on your system
 
+### Getting access to the server
+
+Access to `deploy` and `root` comes from the ed25519 SSH keys on your GitLab account. To get it:
+
+1. Create an ed25519 key if you don't have one (`ssh-keygen -t ed25519`) and add the public key to your GitLab
+   account, following [GitLab's SSH key guide](https://docs.gitlab.com/user/ssh/). RSA, ECDSA and other key types
+   are ignored.
+2. Check that `https://gitlab.com/<your-username>.keys` lists the key.
+3. Open a pull request that adds your GitLab username to `ssh_users` in `provisioning/group_vars/all`, and say in it
+   that the username is yours, because the list grants root and the run only checks that a key exists, not whose it is.
+4. Once it is merged, someone who already has access runs
+   `./provision_production.sh --tags deploy_user`.
+
+To remove someone, take their username out of `ssh_users` and run the same command. The `authorized_keys` files are
+replaced, so only the people in `ssh_users` keep access. The run stops before changing anything if anyone in
+`ssh_users` has no ed25519 key on GitLab (or the username doesn't exist), so a wrong username can't lock people out.
+
+The list trusts whoever owns each username on GitLab at the time of the run. If someone leaves, remove their username
+from `ssh_users` straight away, because a deleted GitLab account's username can be registered by someone else.
+
 ## Deploying to production
 
 One gotcha is that we're still on Capistrano 2 which doesn't apply database migrations
